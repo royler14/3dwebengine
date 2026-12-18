@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="UTF-8">
+<title>Assembly browser tests</title>
+<canvas style="width:480px;height:340px"></canvas>
+<pre id="result">RUNNING</pre>
+<script src="../static/media3d.js"></script>
+<script>
+(async()=>{
+  const canvas=document.querySelector('canvas'),result=document.querySelector('#result');
+  const check=(v,msg)=>{if(!v)throw Error(msg)};
+  const n=300, positions=new Float32Array(9*n);
+  const parts=Array.from({length:n},(_,i)=>{
+    const z=i/n;
+    positions.set([-1,-1,z,1,-1,z,0,1,z],i*9);
+    return {first:i*3,count:3,id:'part-'+i};
+  });
+  const view=IdeaTree3D.createRenderer(canvas,{positions,parts});
+  try {
+    view.setView('front');
+    const center=()=>{const r=canvas.getBoundingClientRect();return view.pick(r.x+r.width/2,r.y+r.height/2)};
+    check(center()==='part-299','24-bit picking and depth order');
+    view.setVisible('part-299',false);
+    check(center()==='part-298','Hide');
+    view.isolate('part-0');
+    check(center()==='part-0','Solo');
+    view.isolate(null);
+    check(center()==='part-298','Restore previous visibility');
+    view.showAll();
+    const meta=view.exportMetadata();
+    meta['part-299'].description='Test';
+    meta['part-299'].explode=[5,0,0];
+    check(view.setMetadata(JSON.stringify(meta)).matched===n,'Round trip');
+    view.explode(1);
+    check(center()!=='part-299','Exploded selection');
+    view.focus('part-299');
+    check(center()==='part-299','Focus follows offset');
+    view.select('part-21');
+    check(view.listParts()[21].selected,'Select');
+    let rejected=false;
+    try{view.setMetadata({'part-1':{url:'javascript:alert(1)'}})}catch{rejected=true}
+    check(rejected&&view.listParts()[299].description==='Test','Atomic validation');
+    result.textContent='PASS';
+  } finally {view.dispose()}
+})().catch(err=>document.querySelector('#result').textContent='FAIL '+err.message);
+</script>

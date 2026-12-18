@@ -1,0 +1,120 @@
+{
+  "Outer": {
+    "name": "Outer race",
+    "group": "Races",
+    "partNumber": "BR-01",
+    "description": "Stationary ring with a contoured raceway.",
+    "manufacturer": "Demo",
+    "explode": [
+      0,
+      0,
+      -18
+    ]
+  },
+  "Inner": {
+    "name": "Inner race",
+    "group": "Races",
+    "partNumber": "BR-02",
+    "description": "The shaft fits inside this bore.",
+    "manufacturer": "Demo",
+    "explode": [
+      0,
+      0,
+      18
+    ]
+  },
+  "Ball-1": {
+    "name": "Ball 01",
+    "group": "Rolling elements",
+    "partNumber": "BR-03",
+    "description": "One of ten identical rolling elements. Each instance has its own ID.",
+    "manufacturer": "Demo"
+  },
+  "Ball-2": {
+    "name": "Ball 02",
+    "group": "Rolling elements",
+    "partNumber": "BR-03",
+    "description": "One of ten identical rolling elements. Each instance has its own ID.",
+    "manufacturer": "Demo"
+  },
+  "Ball-3": {
+    "name": "Ball 03",
+    "group": "Rolling elements",
+    "partNumber": "BR-03",
+    "description": "One of ten identical rolling elements. Each instance has its own ID.",
+    "manufacturer": "Demo"
+  },
+  "Ball-4": {
+    "name": "Ball 04",
+    "group": "Rolling elements",
+    "partNumber": "BR-03",
+    "description": "One of ten identical rolling elements. Each instance has its own ID.",
+    "manufacturer": "Demo"
+  },
+  "Ball-5": {
+    "name": "Ball 05",
+    "group": "Rolling elements",
+    "partNumber": "BR-03",
+    "description": "One of ten identical rolling elements. Each instance has its own ID.",
+    "manufacturer": "Demo"
+  },
+  "Ball-6": {
+    "name": "Ball 06",
+    "group": "Rolling elements",
+    "partNumber": "BR-03",
+    "description": "One of ten identical rolling elements. Each instance has its own ID.",
+    "manufacturer": "Demo"
+  },
+  "Ball-7": {
+    "name": "Ball 07",
+    "group": "Rolling elements",
+    "partNumber": "BR-03",
+    "description": "One of ten identical rolling elements. Each instance has its own ID.",
+    "manufacturer": "Demo"
+  },
+  "Ball-8": {
+    "name": "Ball 08",
+    "group": "Rolling elements",
+    "partNumber": "BR-03",
+    "description": "One of ten identical rolling elements. Each instance has its own ID.",
+    "manufacturer": "Demo"
+  },
+  "Ball-9": {
+    "name": "Ball 09",
+    "group": "Rolling elements",
+    "partNumber": "BR-03",
+    "description": "One of ten identical rolling elements. Each instance has its own ID.",
+    "manufacturer": "Demo"
+  },
+  "Ball-10": {
+    "name": "Ball 10",
+    "group": "Rolling elements",
+    "partNumber": "BR-03",
+    "description": "One of ten identical rolling elements. Each instance has its own ID.",
+    "manufacturer": "Demo"
+  },
+  "Front": {
+    "name": "Front shield",
+    "group": "Shields",
+    "partNumber": "BR-04",
+    "description": "Thin removable dust shield. Hide to inspect the rolling elements.",
+    "manufacturer": "Demo",
+    "explode": [
+      0,
+      0,
+      40
+    ]
+  },
+  "Back": {
+    "name": "Rear shield",
+    "group": "Shields",
+    "partNumber": "BR-04",
+    "description": "Thin removable dust shield. Hide to inspect the rolling elements.",
+    "manufacturer": "Demo",
+    "explode": [
+      0,
+      0,
+      -40
+    ]
+  }
+}

@@ -1,0 +1,35 @@
+*{box-sizing:border-box}
+:root{color-scheme:dark;--a:#79e6cc;--line:#30404e}
+body{margin:auto;max-width:1800px;background:#0d141c;color:#f0f5fa;font:14px/1.45 system-ui;padding:0 2vw 18px}
+header,footer,nav,.bar,label,.row{display:flex;align-items:center;gap:8px}
+header,footer{flex-wrap:wrap;padding:16px 0}
+header strong{font-size:20px;letter-spacing:-.7px;margin-right:auto}
+b,a,output{color:var(--a)}
+button,select,input[type=search]{color:inherit;font:inherit;background:#23313f;border:1px solid transparent;border-radius:7px;padding:8px 13px;cursor:pointer}
+button:hover,select:hover{background:#324457}
+.primary,.primary:hover{color:#102524;background:var(--a);font-weight:600}
+main{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:16px}
+.stage,aside{border-radius:14px;border:1px solid var(--line);overflow:hidden;background:#151e29}
+.stage{position:relative;background:radial-gradient(#283a48,#121b25);height:calc(100dvh - 200px);min-height:390px}
+canvas{display:block;width:100%;height:100%;touch-action:none;cursor:grab}
+.label,nav{position:absolute;left:18px}
+.label{top:18px;pointer-events:none}
+nav{bottom:18px}
+small{display:block;color:#a1b5c7;font-size:13px}
+footer,.bar{justify-content:space-between}
+input{accent-color:var(--a)}
+summary{cursor:pointer;color:#a1b5c7;margin:12px 0}
+details label{display:inline-flex}
+aside{display:flex;flex-direction:column;max-height:calc(100dvh - 92px);min-height:520px}
+.bar{padding:10px 15px}
+#search{margin:0 14px 12px;cursor:text}
+#parts{flex:1;overflow:auto;padding:0 9px 10px}
+.row{border-radius:6px;padding:0 6px}
+.row button{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;background:none;padding:6px}
+.row:hover{background:#243441}
+.row.active{background:#294447;color:var(--a)}
+.group{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:#9eb3c5;margin-top:8px;font-weight:600}
+article{border-top:1px solid var(--line);padding:16px;max-height:48%;overflow:auto;overflow-wrap:anywhere}
+article strong{font-size:18px}article p{margin:8px 0}
+#actions{margin-top:14px}
+@media(max-width:850px){main{grid-template-columns:1fr}.stage{height:55dvh;min-height:320px}header strong{width:100%}aside{height:560px}button{padding:7px 9px}body{padding:0 12px}}

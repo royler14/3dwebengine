@@ -194,13 +194,96 @@ function pushTri(pos, nrm, a, b, c, na = null, nb = null, nc = null) {
   nrm.push(...na, ...nb, ...nc);
 }
 
+
+// Ranges are expressed in vertices. Keep instance identity separate from display names.
+function ranges(positions) {
+  const parts = [], ids = new Set(), next = new Map();
+  function finish(label, group = '', metadata = {}) {
+    const first = parts.length ? parts.at(-1).first + parts.at(-1).count : 0;
+    const count = positions.length / 3 - first;
+    if (!count) return;
+    const name = String(label || '').trim() || 'Part ' + (parts.length + 1);
+    const base = String(metadata?.id || name);
+    let id = base, n = next.get(base) || 2;
+    while (ids.has(id)) id = base + '#' + n++;
+    next.set(base, n);
+    ids.add(id);
+    parts.push({ id, name, first, count, group, metadata });
+  }
+  return { parts, finish };
+}
+
+// Union triangles sharing an exact Float32 position. Hash collisions compare XYZ.
+function islands(g, limit) {
+  const p = g.positions, n = p.length / 9;
+  if (n < 2 || !limit) return;
+  if (n > limit) { g.notice = 'Connectivity skipped above ' + limit + ' triangles'; return; }
+  const parents = new Int32Array(n).fill(-1);
+  function root(i) {
+    while (parents[i] >= 0) {
+      if (parents[parents[i]] >= 0) parents[i] = parents[parents[i]];
+      i = parents[i];
+    }
+    return i;
+  }
+  const bits = new Uint32Array(p.buffer, p.byteOffset, p.length);
+  const table = new Int32Array(2 ** Math.ceil(Math.log2(5*n)));
+  const mask = table.length - 1;
+  const word = j => p[j] === 0 ? 0 : bits[j];
+  for (let i=0; i<p.length; i+=3) {
+    let h = Math.imul(word(i),73856093)^Math.imul(word(i+1),19349663)^Math.imul(word(i+2),83492791);
+    h = (h ^ (h >>> 16)) & mask;
+    while (table[h]) {
+      const j = table[h]-1;
+      if (p[i]===p[j] && p[i+1]===p[j+1] && p[i+2]===p[j+2]) {
+        let a=root(Math.floor(i/9)), b=root(Math.floor(j/9));
+        if (a!==b) {
+          if (parents[a]>parents[b]) [a,b]=[b,a];
+          parents[a]+=parents[b]; parents[b]=a;
+        }
+        break;
+      }
+      h=(h+1)&mask;
+    }
+    if (!table[h]) table[h]=i+1;
+  }
+  const groups = new Map();
+  for(let i=0;i<n;i++) {
+    const k=root(i);
+    groups.set(k,(groups.get(k)||0)+1);
+    if(groups.size>4096) { g.notice='Over 4096 islands. Kept as one mesh'; return; }
+  }
+  if(groups.size<2) return;
+  let offset=0;
+  g.parts=[];
+  for(const [k,size] of groups) {
+    const id='island-'+(g.parts.length+1);
+    g.parts.push({id,name:id,first:offset*3,count:size*3});
+    groups.set(k,offset); offset+=size;
+  }
+  const order=new Uint32Array(n);
+  for(let i=0;i<n;i++){
+    const k=root(i);
+    order[i]=groups.get(k);
+    groups.set(k,order[i]+1);
+  }
+  for(const key of ['positions','normals','colors']) {
+    const src=g[key];
+    if(!src) continue;
+    const dst=new src.constructor(src.length);
+    for(let i=0;i<n;i++) for(let c=0;c<9;c++) dst[order[i]*9+c]=src[i*9+c];
+    g[key]=dst;
+  }
+}
+
 function sceneGeometry(scene) {
   const meshes = Array.isArray(scene.meshes) ? scene.meshes : [];
   const materials = Array.isArray(scene.materials) ? scene.materials : [];
   const positions = [], normals = [], colors = [];
   const used = new Set();
 
-  function addMesh(index, matrix) {
+  const {parts,finish}=ranges(positions);
+  function addMesh(index, matrix, label, group) {
     const mesh = meshes[index];
     if (!mesh || !Array.isArray(mesh.vertices) || !Array.isArray(mesh.faces)) return;
     used.add(index);
@@ -222,16 +305,17 @@ function sceneGeometry(scene) {
         addTriColors(colors, colorAt(root), colorAt(ib), colorAt(ic));
       }
     }
+    finish(label || mesh.name, group);
   }
 
-  function walk(node, parent) {
+  function walk(node, parent, path=[]) {
     if (!node || typeof node !== 'object') return;
     const local = Array.isArray(node.transformation) && node.transformation.length === 16
       ? node.transformation.map(Number)
       : IDENTITY;
     const world = mul4(parent, local);
-    if (Array.isArray(node.meshes)) for (const idx of node.meshes) addMesh(Number(idx), world);
-    if (Array.isArray(node.children)) for (const child of node.children) walk(child, world);
+    if (Array.isArray(node.meshes)) for (const idx of node.meshes) addMesh(Number(idx), world, node.name, path.join(' / '));
+    if (Array.isArray(node.children)) for (const child of node.children) walk(child, world, node.name ? [...path,node.name] : path);
   }
 
   if (scene.rootnode) walk(scene.rootnode, IDENTITY);
@@ -239,7 +323,7 @@ function sceneGeometry(scene) {
   for (let i = 0; i < meshes.length; i++) if (!used.has(i)) addMesh(i, IDENTITY);
   if (positions.length < 9) throw new Error('Assimp: геометрия не найдена');
   return {
-    positions: new Float32Array(positions),
+    parts, positions: new Float32Array(positions),
     normals: new Float32Array(normals),
     colors: new Float32Array(colors),
     hasColors: colors.some((v, i) => Math.abs(v - DEFAULT_COLOR[i % 3]) > 0.01)
@@ -248,8 +332,16 @@ function sceneGeometry(scene) {
 
 function parseObj(buf) {
   const text = new TextDecoder().decode(buf), vertices = [], vertexColors = [], positions = [], normals = [], colors = [];
+  const {parts,finish}=ranges(positions);
+  let object='', group='';
   for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
+    const line = raw.trim().replace(/\s+#.*$/, '').replace(/^([vgof])\s+/, '$1 ');
+    if (/^[og] /.test(line)) {
+      finish(group || object, group ? object : '');
+      if(line[0]==='o') { object=line.slice(2).trim(); group=''; }
+      else group=line.slice(2).trim();
+      continue;
+    }
     if (!line || line[0] === '#') continue;
     if (line.startsWith('v ')) {
       const p = line.split(/\s+/);
@@ -270,9 +362,10 @@ function parseObj(buf) {
       }
     }
   }
+  finish(group || object, group ? object : '');
   if (positions.length < 9) throw new Error('OBJ: не нашёл треугольную геометрию');
   return {
-    positions: new Float32Array(positions),
+    parts, positions: new Float32Array(positions),
     normals: new Float32Array(normals),
     colors: new Float32Array(colors),
     hasColors: vertexColors.some(Boolean)
@@ -310,7 +403,10 @@ function accessorValues(gltf, bins, idx) {
   const comps = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 }[a.type] || 1;
   const bpc = { 5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4 }[a.componentType];
   if (!bpc) throw new Error('GLTF: неподдерживаемый componentType');
-  const start = (bv.byteOffset || 0) + (a.byteOffset || 0), stride = bv.byteStride || comps * bpc, count = a.count || 0, out = new Array(count * comps), dv = new DataView(bin);
+  const start=(bv.byteOffset || 0)+(a.byteOffset || 0), stride=bv.byteStride || comps*bpc, count=a.count;
+  if(a.sparse || !Number.isSafeInteger(count) || count<0 || stride<comps*bpc ||
+     start<0 || start+(count-1)*stride+comps*bpc>bin.byteLength) throw Error('Unsupported or invalid accessor');
+  const out=new Array(count*comps), dv=new DataView(bin);
   const read = off => {
     switch (a.componentType) {
       case 5120: return dv.getInt8(off);
@@ -334,29 +430,65 @@ function gltfMaterialColor(gltf, index) {
     || DEFAULT_COLOR;
 }
 
-function extractGltf(gltf, bins) {
-  let prim = null;
-  for (const mesh of gltf.meshes || []) { for (const p of mesh.primitives || []) { if (p.attributes && p.attributes.POSITION !== undefined && (p.mode === undefined || p.mode === 4)) { prim = p; break; } } if (prim) break; }
-  if (!prim) throw new Error('GLTF: нет TRIANGLES/POSITION');
-  const pv = accessorValues(gltf, bins, prim.attributes.POSITION), nv = prim.attributes.NORMAL !== undefined ? accessorValues(gltf, bins, prim.attributes.NORMAL) : null;
-  const cv = prim.attributes.COLOR_0 !== undefined ? accessorValues(gltf, bins, prim.attributes.COLOR_0) : null;
-  const idx = prim.indices !== undefined ? accessorValues(gltf, bins, prim.indices).values : Array.from({ length: pv.count }, (_, i) => i);
-  const positions = [], normals = [], colors = [];
-  const material = gltfMaterialColor(gltf, prim.material);
-  const pointFor = i => [pv.values[i * 3], pv.values[i * 3 + 1], pv.values[i * 3 + 2]];
-  const normalFor = i => nv ? [nv.values[i * 3], nv.values[i * 3 + 1], nv.values[i * 3 + 2]] : null;
-  const colorFor = i => cv ? cleanColor([cv.values[i * cv.components], cv.values[i * cv.components + 1], cv.values[i * cv.components + 2]], material) : material;
-  for (let i = 0; i + 2 < idx.length; i += 3) {
-    const ia = idx[i], ib = idx[i + 1], ic = idx[i + 2];
-    pushTri(positions, normals, pointFor(ia), pointFor(ib), pointFor(ic), normalFor(ia), normalFor(ib), normalFor(ic));
-    addTriColors(colors, colorFor(ia), colorFor(ib), colorFor(ic));
+function localTransform(node) {
+  if(node.matrix) return IDENTITY.map((_,i)=>node.matrix[(i%4)*4+Math.floor(i/4)]);
+  const [x,y,z,w]=node.rotation || [0,0,0,1];
+  const [a,b,c]=node.scale || [1,1,1], [u,v,t]=node.translation || [0,0,0];
+  return [
+    (1-2*(y*y+z*z))*a, 2*(x*y-z*w)*b, 2*(x*z+y*w)*c, u,
+    2*(x*y+z*w)*a, (1-2*(x*x+z*z))*b, 2*(y*z-x*w)*c, v,
+    2*(x*z-y*w)*a, 2*(y*z+x*w)*b, (1-2*(x*x+y*y))*c, t,
+    0,0,0,1
+  ];
+}
+
+function extractGltf(gltf,bins) {
+  const positions=[], normals=[], colors=[];
+  const {parts,finish}=ranges(positions);
+  const nodes=gltf.nodes || [], meshes=gltf.meshes || [], visited=new Set();
+  function emit(prim,world,normalMatrix) {
+    if ((prim.mode ?? 4)!==4 || prim.attributes?.POSITION===undefined) return;
+    const pv = accessorValues(gltf, bins, prim.attributes.POSITION), nv = prim.attributes.NORMAL !== undefined ? accessorValues(gltf, bins, prim.attributes.NORMAL) : null;
+    const cv = prim.attributes.COLOR_0 !== undefined ? accessorValues(gltf, bins, prim.attributes.COLOR_0) : null;
+    const idx = prim.indices !== undefined ? accessorValues(gltf, bins, prim.indices).values : Array.from({ length: pv.count }, (_, i) => i);
+    const material = gltfMaterialColor(gltf, prim.material);
+    const pointFor = i => [pv.values[i * 3], pv.values[i * 3 + 1], pv.values[i * 3 + 2]];
+    const normalFor = i => nv ? [nv.values[i * 3], nv.values[i * 3 + 1], nv.values[i * 3 + 2]] : null;
+    const colorFor = i => cv ? cleanColor([cv.values[i * cv.components], cv.values[i * cv.components + 1], cv.values[i * cv.components + 2]], material) : material;
+    for (let i = 0; i + 2 < idx.length; i += 3) {
+      const ia = idx[i], ib = idx[i + 1], ic = idx[i + 2];
+      if (![ia,ib,ic].every(i => Number.isInteger(i) && i>=0 && i<pv.count)) throw Error('Invalid glTF triangle index');
+      const pos = i => point(world,pointFor(i));
+      const normal = i => nv ? normalPoint(normalMatrix,normalFor(i)) : null;
+      pushTri(positions, normals, pos(ia), pos(ib), pos(ic), normal(ia), normal(ib), normal(ic));
+      addTriColors(colors, colorFor(ia), colorFor(ib), colorFor(ic));
+    }
   }
-  if (positions.length < 9) throw new Error('GLTF: пустая геометрия');
+  function visit(index,parent,path) {
+    if (visited.has(index)) throw Error('Repeated glTF node or cycle');
+    visited.add(index);
+    const node=nodes[index], world=mul4(parent,localTransform(node));
+    const mesh=meshes[node.mesh];
+    if(mesh) {
+      const [a,b,c,,d,e,f,,g,h,i]=world;
+      const cofactor=[e*i-f*h,f*g-d*i,d*h-e*g,0,c*h-b*i,a*i-c*g,b*g-a*h,0,b*f-c*e,c*d-a*f,a*e-b*d,0];
+      for(const prim of mesh.primitives) emit(prim,world,cofactor);
+      const extras={...mesh.extras,...node.extras}, metadata={};
+      for(const field of ['id','name','manufacturer','group','partNumber','description','url']){
+        if(typeof extras[field]==='string') metadata[field]=extras[field];
+      }
+      if(metadata.url && !/^https?:\/\//i.test(metadata.url)) delete metadata.url;
+      finish(node.name || mesh.name, path.join(' / '), metadata);
+    }
+    for(const child of node.children || []) visit(child,world,node.name?[...path,node.name]:path);
+  }
+  if(!nodes.length) meshes.forEach((_,mesh)=>nodes.push({mesh}));
+  const children=new Set(nodes.flatMap(n=>n.children||[]));
+  const roots=gltf.scenes?.[gltf.scene ?? 0]?.nodes ?? nodes.map((_,i)=>i).filter(i=>!children.has(i));
+  for (const root of roots) visit(root,IDENTITY,[]);
+  if(!positions.length) throw Error('glTF has no triangle primitives');
   return {
-    positions: new Float32Array(positions),
-    normals: new Float32Array(normals),
-    colors: new Float32Array(colors),
-    hasColors: !!cv || Math.abs(material[0] - DEFAULT_COLOR[0]) > 0.01 || Math.abs(material[1] - DEFAULT_COLOR[1]) > 0.01 || Math.abs(material[2] - DEFAULT_COLOR[2]) > 0.01
+    parts, positions: new Float32Array(positions), normals:new Float32Array(normals), colors:new Float32Array(colors), hasColors:true
   };
 }
 
@@ -413,6 +545,7 @@ function occtMeshToGeometry(result) {
     throw new Error(`OpenCascade не получил треугольную сетку из STEP${details ? `: ${details}` : ''}`);
   }
   const positions = [], normals = [], colors = [];
+  const {parts,finish}=ranges(positions);
   for (const mesh of meshes) {
     const verts = mesh?.attributes?.position?.array || [];
     const norms = mesh?.attributes?.normal?.array || [];
@@ -437,10 +570,11 @@ function occtMeshToGeometry(result) {
       addTriColors(colors, color);
       triangleIndex++;
     }
+    finish(mesh.name);
   }
   if (positions.length < 9) throw new Error('OpenCascade: после tessellation нет валидных треугольников');
   return {
-    positions: new Float32Array(positions),
+    parts, positions: new Float32Array(positions),
     normals: new Float32Array(normals),
     colors: new Float32Array(colors),
     hasColors: colors.some((v, i) => Math.abs(v - DEFAULT_COLOR[i % 3]) > 0.01),
@@ -509,6 +643,22 @@ self.onmessage = async event => {
       geometry = await parseIpt(primary);
       engine = geometry.engine || 'cadmpeg IPT worker';
     }
+    const ext=extOf(primary.name);
+    if (['.step','.stp','.iges','.igs','.brep'].includes(ext)) {
+      const occt=await loadOcct();
+      const read=ext==='.brep'?'ReadBrepFile':ext.startsWith('.i')?'ReadIgesFile':'ReadStepFile';
+      geometry=occtMeshToGeometry(occt[read](new Uint8Array(primary.buffer),null));
+      engine='OCCT/WASM';
+    }
+    if (files.length===1 && ['.obj','.gltf','.glb'].includes(ext)) {
+      try {
+        geometry=parseNative(primary.buffer, primary.name);
+        engine='native assembly worker';
+      } catch(error) {
+        if(ext==='.obj') throw error;
+        // Allow installed Assimp to handle unsupported encodings.
+      }
+    }
     try {
       if (!geometry) {
         self.postMessage({ type: 'status', text: 'Загружаю Assimp/WASM…' });
@@ -555,7 +705,11 @@ self.onmessage = async event => {
         throw new Error(`${a}; fallback: ${n}`);
       }
     }
+    if (!geometry.parts?.length && ['.stl','.ply'].includes(ext)) {
+      islands(geometry,msg.splitLimit ?? 500000);
+    }
     const message = {
+      parts: geometry.parts, notice: geometry.notice,
       type: 'done',
       positions: geometry.positions.buffer,
       normals: geometry.normals.buffer,

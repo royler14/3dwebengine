@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Idea Tree 3D assembly catalog",
+  "type": "object",
+  "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "name": {"type": "string"},
+      "group": {"type": "string"},
+      "manufacturer": {"type": "string"},
+      "partNumber": {"type": "string"},
+      "description": {"type": "string"},
+      "url": {"type": "string", "pattern": "^(?:$|[Hh][Tt][Tt][Pp][Ss]?://.+)$"},
+      "explode": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}}
+    }
+  }
+}

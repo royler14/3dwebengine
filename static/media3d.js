@@ -147,7 +147,7 @@ function extractEmbeddedRaster(buffer){const u8=new Uint8Array(buffer),dv=new Da
   const W=32*1024*1024,windows=[[0,Math.min(u8.length,W)]];if(u8.length>W)windows.push([Math.max(0,u8.length-W),u8.length]);for(const [a,b] of windows){const raw=scanInventorRawThumb(u8,a,b);if(raw)return raw;const dib=scanDibWindow(u8,a,b);if(dib)return dib}return null}
 function extractIptPreview(buffer){const sig=new Uint8Array(buffer,0,Math.min(8,buffer.byteLength)),ole=[0xd0,0xcf,0x11,0xe0,0xa1,0xb1,0x1a,0xe1];if(sig.length<8||!bytesAt(sig,0,ole))throw new Error('IPT: файл не похож на OLE2/Inventor Part');const found=extractEmbeddedRaster(buffer);if(!found)throw new Error('IPT распознан, но встроенный thumbnail не найден. Полный геометрический импорт IPT Assimp не поддерживает');return found}
 
-function parseWithModelWorker(files,{onProgress,signal,maxGeometryBytes,maxFileBytes}={}){
+function parseWithModelWorker(files,{onProgress,signal,maxGeometryBytes,maxFileBytes,splitLimit}={}){
   return new Promise((resolve,reject)=>{
     if(typeof Worker==='undefined')return reject(new Error('Web Worker недоступен'));
     const worker=new Worker(workerURL);
@@ -155,17 +155,19 @@ function parseWithModelWorker(files,{onProgress,signal,maxGeometryBytes,maxFileB
     const abort=()=>finish(reject,new DOMException('Просмотр отменён','AbortError'));
     const finish=(fn,v)=>{if(settled)return;settled=true;signal?.removeEventListener('abort',abort);worker.terminate();fn(v)};
     if(signal){if(signal.aborted)return abort();signal.addEventListener('abort',abort,{once:true})}
-    worker.onmessage=e=>{const m=e.data||{};if(m.type==='status')onProgress?.(m.text||'Разбираю модель…');else if(m.type==='done')finish(resolve,{positions:new Float32Array(m.positions),normals:m.normalType==='int8'?new Int8Array(m.normals):new Float32Array(m.normals),colors:m.colors?(m.colorType==='uint8'?new Uint8Array(m.colors):new Float32Array(m.colors)):null,normalized:!!m.normalized,dimensions:m.dimensions,bytesRead:m.bytesRead,triangles:Number(m.triangles)||0,engine:m.engine||'worker',hasColors:!!m.hasColors});else if(m.type==='error')finish(reject,new Error(m.message||'Ошибка 3D worker'))};
+    worker.onmessage=e=>{const m=e.data||{};if(m.type==='status')onProgress?.(m.text||'Разбираю модель…');else if(m.type==='done')finish(resolve,{parts:m.parts,notice:m.notice,positions:new Float32Array(m.positions),normals:m.normalType==='int8'?new Int8Array(m.normals):new Float32Array(m.normals),colors:m.colors?(m.colorType==='uint8'?new Uint8Array(m.colors):new Float32Array(m.colors)):null,normalized:!!m.normalized,dimensions:m.dimensions,bytesRead:m.bytesRead,triangles:Number(m.triangles)||0,engine:m.engine||'worker',hasColors:!!m.hasColors});else if(m.type==='error')finish(reject,new Error(m.message||'Ошибка 3D worker'))};
     worker.onerror=e=>finish(reject,new Error(e.message||'Ошибка 3D worker'));
     worker.onmessageerror=()=>finish(reject,new Error('Не удалось получить геометрию из worker'));
     const payload=files.map(f=>({name:f.name,buffer:f.buffer,url:f.url,size:f.size}));
     const transfers=[...new Set(payload.map(f=>f.buffer).filter(b=>b instanceof ArrayBuffer))];
-    try{worker.postMessage({type:'parse',files:payload,maxGeometryBytes,maxFileBytes},transfers)}catch(e){finish(reject,e)}
+    try{worker.postMessage({type:'parse',files:payload,maxGeometryBytes,maxFileBytes,splitLimit},transfers)}catch(e){finish(reject,e)}
   });
 }
 
 async function loadGeometry(files,primaryName,opts={}){
-  const list=Array.isArray(files)?files:[{name:primaryName,buffer:files}];
+  const list=Array.isArray(files)?[...files]:[{name:primaryName,buffer:files}];
+  const index=list.findIndex(f=>f.name===primaryName);
+  if(index>0)list.unshift(...list.splice(index,1));
   if(typeof Worker!=='undefined'){
     try{return await parseWithModelWorker(list,opts)}catch(e){
       if(e.name==='AbortError'||opts.signal?.aborted||extOf(primaryName)==='.stl')throw e;
@@ -181,28 +183,112 @@ async function loadGeometry(files,primaryName,opts={}){
   const g=parse(primary.buffer,primary.name);g.engine='native fallback';return g;
 }
 
-function createRenderer(canvas,geometry,{onInfo,onError}={},formatName='3D'){
+
+// The public catalogue never retains typed geometry or arbitrary JSON fields.
+function catalogFields(input) {
+  if (!input || typeof input!=='object' || Array.isArray(input)) throw TypeError('Expected a metadata object');
+  const data={};
+  for(const key of ['name','group','manufacturer','partNumber','description','url']) {
+    if(!Object.hasOwn(input,key)) continue;
+    if(typeof input[key]!=='string') throw TypeError(key+' must be a string');
+    data[key]=input[key];
+  }
+  if(Object.hasOwn(input,'explode')) {
+    if(!Array.isArray(input.explode)||input.explode.length!==3||!input.explode.every(Number.isFinite))
+      throw TypeError('explode must contain three finite numbers');
+    data.explode=[...input.explode];
+  }
+  if(data.url && !/^https?:\/\//i.test(data.url)) throw Error('Use an HTTP(S) product URL');
+  if(data.url) data.url=new URL(data.url).href;
+  return data;
+}
+
+function prepareParts(g) {
+  const pos=g.positions, ids=new Set();
+  const ranges=g.parts?.length?g.parts:[{id:'mesh',name:'Mesh',first:0,count:pos.length/3}];
+  if(ranges.length>0xffffff) throw Error('Too many parts for 24-bit selection');
+  let cursor=0;
+  const scale=(Math.max(...(g.dimensions || [])) || 1)/1.75;
+  const result=ranges.map(({first,count,id,name,group,metadata},index)=>{
+    if(first!==cursor || !Number.isSafeInteger(count) || count<=0 || count%3 || first+count>pos.length/3)
+      throw Error('Part ranges must cover consecutive complete triangles');
+    if(!id || typeof id!=='string' || ids.has(id)) throw Error('Part IDs must be unique strings');
+    ids.add(id); cursor+=count;
+    const min=[Infinity,Infinity,Infinity], max=[-Infinity,-Infinity,-Infinity];
+    for(let i=3*first;i<3*cursor;i+=3) for(let j=0;j<3;j++){
+      const v=pos[i+j];
+      if(v<min[j]) min[j]=v;
+      if(v>max[j]) max[j]=v;
+    }
+    const center=min.map((v,j)=>(v+max[j])/2);
+    const dimensions=min.map((v,j)=>(max[j]-v)*scale);
+    const defaults={name:name||id,group:group||'',...catalogFields(metadata || {})};
+    return {first,count,id,defaults,data:defaults,dimensions,center,hidden:false,key:index+1};
+  });
+  if(cursor*3!==pos.length) throw Error('Incomplete part ranges');
+  return result;
+}
+
+function createRenderer(canvas,geometry,{onInfo,onError,onChange,metadata}={},formatName='3D'){
   geometry=normalizeGeometry(geometry);
   const vertexCount=geometry.positions.length/3,triangles=vertexCount/3;
   const info={triangles,format:formatName,engine:geometry.engine||'browser',colors:!!geometry.hasColors,dimensions:geometry.dimensions,bytesRead:geometry.bytesRead};
+  const parts=prepareParts(geometry), byId=new Map(parts.map(p=>[p.id,p]));
+  info.partCount=parts.length; info.notice=geometry.notice;
+  let selected=null,solo=null,spread=0,down=null,redraw;
+  function lookup(id) {
+    const p=byId.get(id);
+    if(!p) throw Error('Unknown part: '+id);
+    return p;
+  }
+  const visible=p=>solo!==null?p.id===solo:!p.hidden;
+  const modelScale=1.75/(Math.max(...(info.dimensions||[]))||1);
+  function offset(p,j) {
+    return spread * (p.data.explode ? p.data.explode[j]*modelScale : p.center[j]);
+  }
+  function describe(p) {
+    return {...p.data,id:p.id,dimensions:[...p.dimensions],triangles:p.count/3,
+      visible:visible(p),hidden:p.hidden,selected:selected===p.id,isolated:solo===p.id};
+  }
+  function listParts(){return parts.map(describe)}
+  function setMetadata(input,notify=true) {
+    const map=typeof input==='string'?JSON.parse(input):input;
+    if(!map || typeof map!=='object' || Array.isArray(map)) throw TypeError('Expected JSON keyed by component ID');
+    const changes=new Map(),unmatched=[];
+    for(const [id,value] of Object.entries(map)) {
+      if(!byId.has(id)) {unmatched.push(id);continue}
+      changes.set(id,catalogFields(value));
+    }
+    for(const p of parts) p.data={...p.defaults,...changes.get(p.id)};
+    if(notify) redraw();
+    return {matched:changes.size,unmatched};
+  }
+  function exportMetadata() {
+    return Object.fromEntries(parts.map(p=>[p.id,{manufacturer:'',partNumber:'',description:'',url:'',...p.data}]));
+  }
+  if(metadata!=null) setMetadata(metadata,false);
   const gl=canvas.getContext('webgl',{antialias:true,alpha:true});if(!gl)throw new Error('WebGL недоступен в этом браузере');
   if(gl.isContextLost())throw new Error('Видеокарта восстанавливает 3D-контекст. Повтори открытие модели через несколько секунд.');
+  let target=null,colorBuffer=null,depthBuffer=null,tw=0,th=0;
   const buffers=[],shaders=[],events=new AbortController();let prog=null,ro=null;
+  let pivot=null;
   let orientation=initialOrientation(),distance=3.25,panX=0,panY=0,dirty=true,raf=0,drag=null,disposed=false;
   function dispose({loseContext=false}={}){
     if(disposed)return;disposed=true;events.abort();ro?.disconnect();if(raf)cancelAnimationFrame(raf);
+    gl.deleteFramebuffer(target);gl.deleteTexture(colorBuffer);gl.deleteRenderbuffer(depthBuffer);
     for(const b of buffers)gl.deleteBuffer(b);for(const s of shaders)gl.deleteShader(s);if(prog)gl.deleteProgram(prog);
     geometry=null;drag=null;
     if(loseContext)gl.getExtension('WEBGL_lose_context')?.loseContext();
   }
   try{
-  const vs=`attribute vec3 aPosition;attribute vec3 aNormal;attribute vec3 aColor;uniform mat4 uMVP;uniform mat4 uModel;varying vec3 vN;varying vec3 vP;varying vec3 vColor;void main(){vec4 p=uModel*vec4(aPosition,1.0);vP=p.xyz;vN=mat3(uModel)*aNormal;vColor=aColor;gl_Position=uMVP*vec4(aPosition,1.0);}`;
+  const vs=`uniform vec3 uOffset;attribute vec3 aPosition;attribute vec3 aNormal;attribute vec3 aColor;uniform mat4 uMVP;uniform mat4 uModel;varying vec3 vN;varying vec3 vP;varying vec3 vColor;void main(){vec4 p=uModel*vec4(aPosition+uOffset,1.0);vP=p.xyz;vN=mat3(uModel)*aNormal;vColor=aColor;gl_Position=uMVP*vec4(aPosition+uOffset,1.0);}`;
   const fs=`#ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
 #else
 precision mediump float;
 #endif
-varying vec3 vN;varying vec3 vP;varying vec3 vColor;void main(){vec3 N=dot(vN,vN)>.000001?normalize(vN):vec3(0.0,0.0,1.0);if(!gl_FrontFacing)N=-N;vec3 L1=normalize(vec3(.38,.70,.60));vec3 L2=normalize(vec3(-.72,.22,.50));float key=abs(dot(N,L1));float fill=abs(dot(N,L2));float top=max(dot(N,vec3(0.0,1.0,0.0)),0.0);vec3 base=max(vColor,vec3(.025));vec3 col=base*(.52+.30*key+.15*fill+.08*top);gl_FragColor=vec4(col,1.0);}`;
+uniform vec4 uPick;uniform float uActive;
+varying vec3 vN;varying vec3 vP;varying vec3 vColor;void main(){if(uPick.a>0.5){gl_FragColor=uPick;return;}vec3 N=dot(vN,vN)>.000001?normalize(vN):vec3(0.0,0.0,1.0);if(!gl_FrontFacing)N=-N;vec3 L1=normalize(vec3(.38,.70,.60));vec3 L2=normalize(vec3(-.72,.22,.50));float key=abs(dot(N,L1));float fill=abs(dot(N,L2));float top=max(dot(N,vec3(0.0,1.0,0.0)),0.0);vec3 base=max(vColor,vec3(.025));vec3 col=base*(.52+.30*key+.15*fill+.08*top);gl_FragColor=vec4(mix(col,vec3(1.,.61,.12),uActive),1.0);}`;
   prog=gl.createProgram();
   for(const [type,source] of [[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]]){const shader=compile(gl,type,source);shaders.push(shader);gl.attachShader(prog,shader);}
   gl.linkProgram(prog);if(!gl.getProgramParameter(prog,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(prog)||'link error');gl.useProgram(prog);
@@ -220,10 +306,97 @@ varying vec3 vN;varying vec3 vP;varying vec3 vColor;void main(){vec3 N=dot(vN,vN
   const uMVP=gl.getUniformLocation(prog,'uMVP'),uModel=gl.getUniformLocation(prog,'uModel');
   gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);gl.disable(gl.CULL_FACE);gl.clearColor(0,0,0,0);
   function resize(){const r=canvas.getBoundingClientRect(),dpr=Math.min(2,devicePixelRatio||1),w=Math.max(2,Math.round(r.width*dpr)),h=Math.max(2,Math.round(r.height*dpr));if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;dirty=true;}drawSoon();}
-  function renderNow(){gl.viewport(0,0,canvas.width,canvas.height);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);const aspect=canvas.width/Math.max(1,canvas.height),P=perspective(Math.PI/4,aspect,.05,100),R=qMat4(orientation),V=translate(-distance/Math.min(1,aspect));V[12]=panX;V[13]=panY;const MVP=mul4(P,mul4(V,R));gl.uniformMatrix4fv(uModel,false,R);gl.uniformMatrix4fv(uMVP,false,MVP);gl.drawArrays(gl.TRIANGLES,0,vertexCount);}
+  const uPick=gl.getUniformLocation(prog,'uPick'),uActive=gl.getUniformLocation(prog,'uActive');
+  const uOffset=gl.getUniformLocation(prog,'uOffset');
+  function renderNow(picking=false) {
+    gl.viewport(0,0,canvas.width,canvas.height);
+    gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+    const aspect=canvas.width/Math.max(1,canvas.height);
+    const P=perspective(Math.PI/4,aspect,.05,100),R=qMat4(orientation),V=translate(-distance/Math.min(1,aspect));
+    V[12]=panX; V[13]=panY;
+    if(pivot){
+      const [x,y,z]=pivot.center.map((v,j)=>v+offset(pivot,j));
+      for(let j=0;j<3;j++) V[12+j]-=R[j]*x+R[j+4]*y+R[j+8]*z;
+    }
+    gl.uniformMatrix4fv(uModel,false,R);
+    gl.uniformMatrix4fv(uMVP,false,mul4(P,mul4(V,R)));
+    if(!picking) gl.uniform4f(uPick,0,0,0,0);
+    for(const p of parts) {
+      if(!visible(p)) continue;
+      const k=p.key;
+      if(picking) gl.uniform4f(uPick,(k&255)/255,((k>>8)&255)/255,(k>>16)/255,1);
+      gl.uniform1f(uActive,selected===p.id ? .64 : 0);
+      gl.uniform3f(uOffset,offset(p,0),offset(p,1),offset(p,2));
+      gl.drawArrays(gl.TRIANGLES,p.first,p.count);
+    }
+  }
+
+  // An unmultisampled target keeps adjacent ID colors from mixing at edges.
+  function pick(clientX,clientY) {
+    const rect=canvas.getBoundingClientRect(),w=canvas.width,h=canvas.height;
+    const x=Math.floor((clientX-rect.left)*w/rect.width),y=h-1-Math.floor((clientY-rect.top)*h/rect.height);
+    if(x<0||y<0||x>=w||y>=h||disposed) return null;
+    if(!target) {
+      target=gl.createFramebuffer(); colorBuffer=gl.createTexture(); depthBuffer=gl.createRenderbuffer();
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER,target);
+    try {
+      if(tw!==w||th!==h) {
+        gl.bindTexture(gl.TEXTURE_2D,colorBuffer);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,colorBuffer,0);
+        gl.bindTexture(gl.TEXTURE_2D,null);
+        gl.bindRenderbuffer(gl.RENDERBUFFER,depthBuffer);
+        gl.renderbufferStorage(gl.RENDERBUFFER,gl.DEPTH_COMPONENT16,w,h);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,depthBuffer);
+        if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE) throw Error('Selection framebuffer unavailable');
+        tw=w; th=h;
+      }
+      gl.disable(gl.DITHER); gl.enable(gl.SCISSOR_TEST); gl.scissor(x,y,1,1);
+      renderNow(true);
+      const pixel=new Uint8Array(4);
+      gl.readPixels(x,y,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);
+      const key=pixel[0]+256*pixel[1]+65536*pixel[2];
+      return parts[key-1]?.id ?? null;
+    } finally {
+      gl.disable(gl.SCISSOR_TEST); gl.enable(gl.DITHER);
+      gl.bindFramebuffer(gl.FRAMEBUFFER,null); gl.bindRenderbuffer(gl.RENDERBUFFER,null);
+    }
+  }
+  function changed(){
+    drawSoon();
+    onChange?.({selected,solo,spread});
+  }
+  redraw=changed;
+  function select(id=null){if(id!==null) lookup(id);selected=id;changed()}
+  function isolate(id=null){if(id!==null) {lookup(id);selected=id} solo=id;changed()}
+  function setVisible(ids,value) {
+    const items=(Array.isArray(ids)?ids:[ids]).map(lookup);
+    solo=null;
+    for(const p of items) p.hidden=!value;
+    changed();
+  }
+  function showAll(){for(const p of parts)p.hidden=false;solo=null;changed()}
+  function explode(factor=0) {
+    if(!Number.isFinite(factor)||factor<0) throw RangeError('Invalid explosion factor');
+    spread=factor; changed();
+  }
+  function focus(id) {
+    const p=lookup(id);
+    pivot=p;
+    panX=panY=0;
+    const span=Math.max(...(info.dimensions||[]))||1;
+    distance=Math.max(.2,2.7*Math.hypot(...p.dimensions)/span);
+    p.hidden=false; if(solo)solo=id;
+    selected=id; changed();
+  }
   function draw(){raf=0;if(disposed||!dirty)return;dirty=false;renderNow();}
   function drawSoon(){if(disposed)return;dirty=true;if(!raf)raf=requestAnimationFrame(draw)}
-  function reset(){orientation=initialOrientation();distance=3.25;panX=panY=0;drawSoon()}
+  function reset(){pivot=null;orientation=initialOrientation();distance=3.25;panX=panY=0;drawSoon()}
   function setView(view){orientation=view==='front'?[0,0,0,1]:view==='top'?qAxis([1,0,0],Math.PI/2):view==='right'?qAxis([0,1,0],-Math.PI/2):initialOrientation();panX=panY=0;drawSoon()}
   function snapshot(width=420,height=260){if(disposed||!canvas.width||!canvas.height)return'';renderNow();const out=document.createElement('canvas');out.width=width;out.height=height;const ctx=out.getContext('2d');if(!ctx)return'';let data='',drawn=false;try{ctx.drawImage(canvas,0,0,width,height);drawn=true;data=out.toDataURL('image/webp',.78)}catch{}if(!drawn)return'';if(!data||!data.startsWith('data:image/webp'))try{data=out.toDataURL('image/jpeg',.78)}catch{}return data}
   const listen=(type,fn,options={})=>canvas.addEventListener(type,fn,{...options,signal:events.signal});
@@ -233,17 +406,22 @@ varying vec3 vN;varying vec3 vP;varying vec3 vColor;void main(){vec3 N=dot(vN,vN
   listen('contextmenu',e=>e.preventDefault());
   listen('wheel',e=>{e.preventDefault();distance=Math.max(.2,Math.min(20,distance*Math.exp(e.deltaY*.001)));drawSoon()},{passive:false});listen('dblclick',reset);
   listen('webglcontextlost',e=>{e.preventDefault();dispose();onError?.(new Error('3D-контекст потерян. Повтори открытие модели.'));});
+  listen('pointerdown',e=>{down=e.isPrimary && !e.shiftKey && e.button===0?[e.clientX,e.clientY]:null});
+  listen('pointermove',e=>{if(down && Math.hypot(e.clientX-down[0],e.clientY-down[1])>4)down=null});
+  listen('pointercancel',()=>down=null);
+  listen('pointerup',e=>{if(down && e.button===0)select(pick(e.clientX,e.clientY));down=null});
   ro=new ResizeObserver(resize);ro.observe(canvas);resize();onInfo?.(info);
-  return {reset,setView,snapshot,dispose};
+  return {reset,setView,snapshot,dispose,listParts,setMetadata,exportMetadata,pick,select,isolate,setVisible,showAll,explode,focus};
   }catch(error){dispose();throw error;}
 }
 
-async function mount(canvas,files,name,{onInfo,onError,onProgress,signal,maxGeometryBytes,maxFileBytes}={}){
+async function mount(canvas,files,name,options={}){
+  const {onInfo,onError,onProgress,signal,maxGeometryBytes,maxFileBytes,splitLimit}=options;
   try{
     onProgress?.('Готовлю импортёр…');
-    const geometry=await loadGeometry(files,name,{onProgress,signal,maxGeometryBytes,maxFileBytes});
+    const geometry=await loadGeometry(files,name,{onProgress,signal,maxGeometryBytes,maxFileBytes,splitLimit});
     if(signal?.aborted)throw new DOMException('Просмотр отменён','AbortError');
-    return createRenderer(canvas,geometry,{onInfo,onError},extOf(name).slice(1).toUpperCase()||'3D');
+    return createRenderer(canvas,geometry,options,extOf(name).slice(1).toUpperCase()||'3D');
   }catch(e){onError?.(e);throw e}
 }
 
