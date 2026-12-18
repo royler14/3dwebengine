@@ -2,6 +2,8 @@
 
 A small browser viewer for large triangle meshes. Open a local STL or OBJ, orbit the model, capture a preview or benchmark an existing WebGL setup. Files selected in the demo stay on your machine.
 
+![Procedural demo ring rendered in WebGL](preview.png)
+
 ## Run locally
 
 From the repository root, run `python -m http.server 8000 --bind 127.0.0.1` and open [the demo](http://127.0.0.1:8000/). Use HTTP so the browser can load the worker. No build step is needed for STL or the procedural demo.
