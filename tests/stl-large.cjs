@@ -6,7 +6,7 @@ require('../static/stl-parser.js');
   const triangles=6_291_456,bytes=84+triangles*50;
   globalThis.fetch=async()=>new Response(fixture.stream(triangles),{headers:{'Content-Length':String(bytes)}});
   const start=performance.now();
-  const g=await IdeaTreeSTL.parse({url:'/generated-300MiB.stl'});
+  const g=await WebEngineSTL.parse({url:'/generated-300MiB.stl'});
   assert.equal(g.triangles,triangles);assert.equal(g.bytesRead,bytes);assert.equal(g.colors,null);
   assert.equal(g.positions.byteLength+g.normals.byteLength,triangles*45);
   assert.deepEqual(g.dimensions,[2,3,1]);

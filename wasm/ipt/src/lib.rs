@@ -55,7 +55,7 @@ pub fn ipt_to_step(ipt: &[u8], file_name: &str) -> Result<Vec<u8>, JsValue> {
         author: String::new(),
         organization: String::new(),
         timestamp: String::new(),
-        originating_system: "idea-tree/cadmpeg".into(),
+        originating_system: "3dwebengine/cadmpeg".into(),
     };
 
     let mut step = Vec::<u8>::new();

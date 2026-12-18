@@ -73,7 +73,7 @@ async function load(file,json,sample=false){
     const input=await file.arrayBuffer();
     viewer?.dispose();viewer=null;
     resetPanel(file.name);statusLine.textContent='Loading…';
-    viewer=await IdeaTree3D.mount(canvas,input,file.name,{onInfo,onChange:refresh,
+    viewer=await WebEngine3D.mount(canvas,input,file.name,{onInfo,onChange:refresh,
       splitLimit:Number($('#limit').value),onProgress:text=>statusLine.textContent=text});
     statusLine.textContent='';
     refresh();
@@ -130,7 +130,7 @@ for(const [id,view] of [['topView','top'],['front','front'],['right','right']])$
 function show(){
   viewer?.dispose();
   resetPanel('Benchmark ring');
-  viewer=IdeaTree3D.createRenderer(canvas,ring(+$('#size').value),{onInfo,onChange:refresh},'Demo');
+  viewer=WebEngine3D.createRenderer(canvas,ring(+$('#size').value),{onInfo,onChange:refresh},'Demo');
   refresh();
 }
 // Parametric twisted ring with a fluted cross section.

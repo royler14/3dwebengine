@@ -1,4 +1,4 @@
-# Idea Tree 3D
+# 3D Web Engine
 
 A browser-based **assembly viewer** for inspecting technical models, identifying individual parts and attaching a searchable JSON parts catalog. Built with WebGL 1, a dedicated import worker and optional WebAssembly decoders. No npm install or build step for the core viewer.
 
@@ -79,7 +79,7 @@ Copy the entire [static directory](static/) next to your HTML and load the class
     const file = event.target.files[0];
     if (!file) return;
     view?.dispose();
-    view = await IdeaTree3D.mount(canvas, await file.arrayBuffer(), file.name, {
+    view = await WebEngine3D.mount(canvas, await file.arrayBuffer(), file.name, {
       onInfo: console.log,
       onProgress: console.log,
       onChange: ({selected}) => console.log('Selected', selected)
@@ -97,8 +97,8 @@ Copy the entire [static directory](static/) next to your HTML and load the class
 
 | Call | Effect |
 | --- | --- |
-| `await IdeaTree3D.mount(canvas, input, name, options)` | Load an ArrayBuffer or array of file descriptors. File buffers are transferred to the worker and may be detached. |
-| `IdeaTree3D.createRenderer(canvas, geometry, options)` | Synchronously upload a triangle list. Positions and optional normals and RGB colors are flat Float32 arrays. Normalization changes inputs in place. |
+| `await WebEngine3D.mount(canvas, input, name, options)` | Load an ArrayBuffer or array of file descriptors. File buffers are transferred to the worker and may be detached. |
+| `WebEngine3D.createRenderer(canvas, geometry, options)` | Synchronously upload a triangle list. Positions and optional normals and RGB colors are flat Float32 arrays. Normalization changes inputs in place. |
 | `view.listParts()` | Get IDs, metadata, source dimensions, triangle counts, selection and visibility. |
 | `view.pick(clientX, clientY)` | Return the visible ID under viewport coordinates or null. |
 | `view.select(id)` / `view.select(null)` | Highlight or clear. |

@@ -1,6 +1,6 @@
 'use strict';
 const HEADER_BYTES=84,TRIANGLE_BYTES=50;
-function header(count,solid=false){const b=Buffer.alloc(HEADER_BYTES);b.write(solid?'solid binary STL':'Idea Tree generated test model');b.writeUInt32LE(count,80);return b;}
+function header(count,solid=false){const b=Buffer.alloc(HEADER_BYTES);b.write(solid?'solid binary STL':'3D Web Engine generated test model');b.writeUInt32LE(count,80);return b;}
 function triangle({normal=[0,0,0],vertices=[0,0,0,2,0,0,0,3,1],attribute=0}={}){
   const b=Buffer.alloc(TRIANGLE_BYTES);[...normal,...vertices].forEach((v,i)=>b.writeFloatLE(v,i*4));b.writeUInt16LE(attribute,48);return b;
 }

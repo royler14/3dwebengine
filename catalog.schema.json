@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Idea Tree 3D assembly catalog",
+  "title": "3D Web Engine assembly catalog",
   "type": "object",
   "additionalProperties": {
     "type": "object",

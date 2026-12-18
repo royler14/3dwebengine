@@ -14,7 +14,7 @@
     positions.set([-1,-1,z,1,-1,z,0,1,z],i*9);
     return {first:i*3,count:3,id:'part-'+i};
   });
-  const view=IdeaTree3D.createRenderer(canvas,{positions,parts});
+  const view=WebEngine3D.createRenderer(canvas,{positions,parts});
   try {
     view.setView('front');
     const center=()=>{const r=canvas.getBoundingClientRect();return view.pick(r.x+r.width/2,r.y+r.height/2)};

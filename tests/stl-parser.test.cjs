@@ -4,7 +4,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
 const fixture=require('./stl-fixtures.cjs');
 require('../static/stl-parser.js');
-const parse=globalThis.IdeaTreeSTL.parse;
+const parse=globalThis.WebEngineSTL.parse;
 
 test('binary solid header: full geometry, compact normals, dimensions, no default color buffer',async()=>{
   const g=await parse(fixture.source(fixture.binary(3,{solid:true})));
@@ -52,7 +52,7 @@ test('abort cancels the source stream',async()=>{
 });
 test('STL worker bypasses Assimp and transfers compact geometry; OBJ fallback still works',async()=>{
   const messages=[],imports=[];
-  const context=vm.createContext({ArrayBuffer,Float32Array,Int8Array,Uint8Array,TextDecoder,TextEncoder,DataView,console,IdeaTreeSTL,Set,Map});
+  const context=vm.createContext({ArrayBuffer,Float32Array,Int8Array,Uint8Array,TextDecoder,TextEncoder,DataView,console,WebEngineSTL,Set,Map});
   context.self=context;context.postMessage=(m,transfers)=>messages.push({m,transfers});
   context.importScripts=url=>{imports.push(url);if(url.includes('assimpjs'))throw Error('Unavailable in test');};
   vm.runInContext(fs.readFileSync(path.join(__dirname,'../static/model-worker.js'),'utf8'),context);

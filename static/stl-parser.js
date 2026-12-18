@@ -141,5 +141,5 @@ async function parse(source,{signal,onProgress=()=>{},maxGeometryBytes=512*1024*
     return{positions,normals,colors,hasColors:!!colors,normalized:true,dimensions,triangles:count,bytesRead:received,engine:'STL streaming worker'};
   }finally{await reader.cancel().catch(()=>{});reader.releaseLock?.();}
 }
-globalThis.IdeaTreeSTL={parse};
+globalThis.WebEngineSTL={parse};
 })();

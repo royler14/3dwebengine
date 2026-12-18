@@ -632,7 +632,7 @@ self.onmessage = async event => {
     let engine = 'worker';
     const primary = files[0];
     if (extOf(primary.name) === '.stl') {
-      geometry = await IdeaTreeSTL.parse(primary, {
+      geometry = await WebEngineSTL.parse(primary, {
         maxGeometryBytes: msg.maxGeometryBytes,
         maxFileBytes: msg.maxFileBytes,
         onProgress: text => self.postMessage({ type: 'status', text })

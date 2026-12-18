@@ -179,7 +179,7 @@ async function loadGeometry(files,primaryName,opts={}){
   }
   const primary=list.find(f=>f.name===primaryName)||list[0];
   if(!primary)throw new Error('Нет файла модели');
-  if(extOf(primary.name)==='.stl')return IdeaTreeSTL.parse(primary,opts);
+  if(extOf(primary.name)==='.stl')return WebEngineSTL.parse(primary,opts);
   const g=parse(primary.buffer,primary.name);g.engine='native fallback';return g;
 }
 
@@ -425,5 +425,5 @@ async function mount(canvas,files,name,options={}){
   }catch(e){onError?.(e);throw e}
 }
 
-window.IdeaTree3D={createRenderer,mount,extractIptPreview,formats:['.3d','.3ds','.3mf','.ac','.ac3d','.acc','.amj','.ase','.ask','.b3d','.blend','.bvh','.csm','.cob','.dae','.dxf','.enff','.fbx','.glb','.gltf','.hmb','.ifc','.iqm','.ipt','.irr','.irrmesh','.lwo','.lws','.lxo','.m3d','.md2','.md3','.md5','.md5mesh','.md5anim','.md5camera','.mdc','.mdl','.mesh','.mesh.xml','.mot','.ms3d','.ndo','.nff','.obj','.off','.ogex','.ply','.pmx','.prj','.q3o','.q3s','.raw','.scn','.sib','.smd','.stp','.step','.stl','.ter','.uc','.usd','.usda','.usdc','.vta','.x','.x3d','.xgl','.zgl'],engine:'AssimpJS/WASM'};
+window.WebEngine3D={createRenderer,mount,extractIptPreview,formats:['.3d','.3ds','.3mf','.ac','.ac3d','.acc','.amj','.ase','.ask','.b3d','.blend','.bvh','.csm','.cob','.dae','.dxf','.enff','.fbx','.glb','.gltf','.hmb','.ifc','.iqm','.ipt','.irr','.irrmesh','.lwo','.lws','.lxo','.m3d','.md2','.md3','.md5','.md5mesh','.md5anim','.md5camera','.mdc','.mdl','.mesh','.mesh.xml','.mot','.ms3d','.ndo','.nff','.obj','.off','.ogex','.ply','.pmx','.prj','.q3o','.q3s','.raw','.scn','.sib','.smd','.stp','.step','.stl','.ter','.uc','.usd','.usda','.usdc','.vta','.x','.x3d','.xgl','.zgl'],engine:'AssimpJS/WASM'};
 })();

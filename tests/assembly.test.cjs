@@ -6,7 +6,7 @@ require('../static/stl-parser.js');
 const root=path.join(__dirname,'..');
 const messages=[];
 const ctx=vm.createContext({ArrayBuffer,Float32Array,Int8Array,Uint8Array,TextDecoder,TextEncoder,
-  DataView,console,IdeaTreeSTL,Set,Map,atob,importScripts(){},postMessage:m=>messages.push(m)});
+  DataView,console,WebEngineSTL,Set,Map,atob,importScripts(){},postMessage:m=>messages.push(m)});
 ctx.self=ctx;
 vm.runInContext(fs.readFileSync(path.join(root,'static/model-worker.js'),'utf8'),ctx);
 async function parse(name,text,splitLimit){
