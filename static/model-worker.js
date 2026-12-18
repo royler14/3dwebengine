@@ -1,0 +1,580 @@
+/* Client-side 3D import worker. AssimpJS + WebAssembly runs in the browser, never on the VPS. */
+'use strict';
+importScripts('./stl-parser.js?v=media17');
+
+const MAX_TRIANGLES = 2_000_000;
+const IDENTITY = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+const DEFAULT_COLOR = [0.58, 0.66, 0.88];
+let assimpPromise = null;
+let occtPromise = null;
+let iptWasmPromise = null;
+
+const extOf = name => {
+  const m = String(name || '').toLowerCase().match(/\.[^.]+$/);
+  return m ? m[0] : '';
+};
+
+function loadAssimp() {
+  if (assimpPromise) return assimpPromise;
+  assimpPromise = (async () => {
+    importScripts('./vendor/assimpjs.js?v=0.0.10');
+    if (typeof self.assimpjs !== 'function') throw new Error('AssimpJS не загружен');
+    return self.assimpjs({ locateFile: name => `./vendor/${name}` });
+  })();
+  return assimpPromise;
+}
+
+function optionalImportScripts(url) {
+  try {
+    importScripts(url);
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+
+function occtFactory() {
+  if (typeof self.occtimportjs === 'function') return self.occtimportjs;
+  try {
+    if (typeof occtimportjs === 'function') return occtimportjs;
+  } catch (_) {}
+  return null;
+}
+
+function iptWasmInit() {
+  if (typeof self.wasm_bindgen === 'function') return self.wasm_bindgen;
+  try {
+    if (typeof wasm_bindgen === 'function') return wasm_bindgen;
+  } catch (_) {}
+  return null;
+}
+
+function loadOcct() {
+  if (occtPromise) return occtPromise;
+  occtPromise = (async () => {
+    if (!occtFactory() && !optionalImportScripts('./vendor/occt-import-js.js?v=0.0.23')) {
+      throw new Error('occt-import-js не найден в ./vendor');
+    }
+    const factory = occtFactory();
+    if (typeof factory !== 'function') throw new Error('occt-import-js не загрузился');
+    return factory({ locateFile: name => `./vendor/${name}` });
+  })();
+  return occtPromise;
+}
+
+function loadIptWasm() {
+  if (iptWasmPromise) return iptWasmPromise;
+  iptWasmPromise = (async () => {
+    if (!iptWasmInit() && !optionalImportScripts('./vendor/ipt-wasm/ipt_wasm.js?v=media15')) {
+      throw new Error('IPT WASM не собран: нет ./vendor/ipt-wasm/ipt_wasm.js');
+    }
+    const init = iptWasmInit();
+    if (typeof init !== 'function') throw new Error('IPT WASM loader не найден');
+    const exports = await init('./vendor/ipt-wasm/ipt_wasm_bg.wasm?v=media15');
+    const api = typeof init.ipt_to_step === 'function' ? init : exports;
+    if (typeof api?.ipt_to_step !== 'function') throw new Error('IPT WASM не экспортирует ipt_to_step');
+    return api;
+  })();
+  return iptWasmPromise;
+}
+
+function mul4(a, b) {
+  const o = new Array(16).fill(0);
+  for (let r = 0; r < 4; r++) {
+    for (let c = 0; c < 4; c++) {
+      for (let k = 0; k < 4; k++) o[r * 4 + c] += a[r * 4 + k] * b[k * 4 + c];
+    }
+  }
+  return o;
+}
+
+function point(m, v) {
+  const x = Number(v[0]) || 0, y = Number(v[1]) || 0, z = Number(v[2]) || 0;
+  const w = m[12] * x + m[13] * y + m[14] * z + m[15];
+  const iw = w && Math.abs(w - 1) > 1e-8 ? 1 / w : 1;
+  return [
+    (m[0] * x + m[1] * y + m[2] * z + m[3]) * iw,
+    (m[4] * x + m[5] * y + m[6] * z + m[7]) * iw,
+    (m[8] * x + m[9] * y + m[10] * z + m[11]) * iw
+  ];
+}
+
+function normalPoint(m, v) {
+  const x = Number(v[0]) || 0, y = Number(v[1]) || 0, z = Number(v[2]) || 0;
+  let nx = m[0] * x + m[1] * y + m[2] * z;
+  let ny = m[4] * x + m[5] * y + m[6] * z;
+  let nz = m[8] * x + m[9] * y + m[10] * z;
+  const len = Math.hypot(nx, ny, nz);
+  if (!Number.isFinite(len) || len <= 1e-8) return null;
+  return [nx / len, ny / len, nz / len];
+}
+
+function triNormal(a, b, c) {
+  const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+  const vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+  let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+  const len = Math.hypot(nx, ny, nz) || 1;
+  return [nx / len, ny / len, nz / len];
+}
+
+function cleanNormal(n, fallback) {
+  if (!n || !Number.isFinite(n[0]) || !Number.isFinite(n[1]) || !Number.isFinite(n[2])) return fallback;
+  const len = Math.hypot(n[0], n[1], n[2]);
+  return len > 1e-8 ? [n[0] / len, n[1] / len, n[2] / len] : fallback;
+}
+
+function cleanColor(c, fallback = DEFAULT_COLOR) {
+  if (!c || !Number.isFinite(c[0]) || !Number.isFinite(c[1]) || !Number.isFinite(c[2])) return fallback;
+  const max = Math.max(c[0], c[1], c[2]);
+  const scale = max > 1.01 ? 255 : 1;
+  return [
+    Math.max(0, Math.min(1, c[0] / scale)),
+    Math.max(0, Math.min(1, c[1] / scale)),
+    Math.max(0, Math.min(1, c[2] / scale))
+  ];
+}
+
+function colorFromValue(value) {
+  if (!value) return null;
+  if (Array.isArray(value)) {
+    const flat = Array.isArray(value[0]) ? value[0] : value;
+    if (flat.length >= 3) return cleanColor(flat.map(Number), null);
+  }
+  if (typeof value === 'object') {
+    if (['r', 'g', 'b'].every(k => k in value)) return cleanColor([+value.r, +value.g, +value.b], null);
+    if (['red', 'green', 'blue'].every(k => k in value)) return cleanColor([+value.red, +value.green, +value.blue], null);
+  }
+  if (typeof value === 'string') {
+    const nums = value.match(/[-+]?\d*\.?\d+(?:e[-+]?\d+)?/gi)?.map(Number) || [];
+    if (nums.length >= 3) return cleanColor(nums, null);
+  }
+  return null;
+}
+
+function materialColor(material) {
+  if (!material) return null;
+  for (const key of ['diffuse', 'baseColor', 'base_color', 'color']) {
+    const c = colorFromValue(material[key]);
+    if (c) return c;
+  }
+  const props = Array.isArray(material.properties) ? material.properties : [];
+  const preferred = ['$clr.diffuse', '$clr.base', '$mat.gltf.pbrMetallicRoughness.baseColorFactor'];
+  for (const needle of preferred) {
+    const prop = props.find(p => String(p?.key || '').includes(needle));
+    const c = colorFromValue(prop?.value ?? prop?.data ?? prop?.mData);
+    if (c) return c;
+  }
+  const fallback = props.find(p => /diffuse|base.?color|albedo/i.test(String(p?.key || '')));
+  return colorFromValue(fallback?.value ?? fallback?.data ?? fallback?.mData);
+}
+
+function meshVertexColorReader(mesh) {
+  const sets = mesh?.colors || mesh?.colorsets || mesh?.vertexcolors;
+  const raw = Array.isArray(sets?.[0]) ? sets[0] : Array.isArray(sets) && typeof sets[0] === 'number' ? sets : null;
+  if (!raw || raw.length < 3) return null;
+  const vertexCount = Array.isArray(mesh.vertices) ? Math.floor(mesh.vertices.length / 3) : 0;
+  const stride = vertexCount && raw.length >= vertexCount * 4 ? 4 : 3;
+  return index => {
+    const offset = index * stride;
+    return offset + 2 < raw.length ? cleanColor([+raw[offset], +raw[offset + 1], +raw[offset + 2]], null) : null;
+  };
+}
+
+function addTriColors(colors, a, b = a, c = a) {
+  colors.push(...cleanColor(a), ...cleanColor(b), ...cleanColor(c));
+}
+
+function pushTri(pos, nrm, a, b, c, na = null, nb = null, nc = null) {
+  if (pos.length / 9 >= MAX_TRIANGLES) throw new Error(`Модель больше лимита предпросмотра: ${MAX_TRIANGLES.toLocaleString()} треугольников`);
+  const face = triNormal(a, b, c);
+  na = cleanNormal(na, face);
+  nb = cleanNormal(nb, face);
+  nc = cleanNormal(nc, face);
+  pos.push(...a, ...b, ...c);
+  nrm.push(...na, ...nb, ...nc);
+}
+
+function sceneGeometry(scene) {
+  const meshes = Array.isArray(scene.meshes) ? scene.meshes : [];
+  const materials = Array.isArray(scene.materials) ? scene.materials : [];
+  const positions = [], normals = [], colors = [];
+  const used = new Set();
+
+  function addMesh(index, matrix) {
+    const mesh = meshes[index];
+    if (!mesh || !Array.isArray(mesh.vertices) || !Array.isArray(mesh.faces)) return;
+    used.add(index);
+    const verts = mesh.vertices;
+    const norms = Array.isArray(mesh.normals) && mesh.normals.length >= verts.length ? mesh.normals : null;
+    const meshColor = materialColor(materials[Number(mesh.materialindex) || 0]) || DEFAULT_COLOR;
+    const vertexColor = meshVertexColorReader(mesh);
+    const at = i => point(matrix, [verts[i * 3], verts[i * 3 + 1], verts[i * 3 + 2]]);
+    const normalAt = i => norms ? normalPoint(matrix, [norms[i * 3], norms[i * 3 + 1], norms[i * 3 + 2]]) : null;
+    const colorAt = i => vertexColor?.(i) || meshColor;
+    for (const face of mesh.faces) {
+      if (!Array.isArray(face) || face.length < 3) continue;
+      const root = Number(face[0]);
+      if (!Number.isInteger(root)) continue;
+      for (let k = 1; k + 1 < face.length; k++) {
+        const ib = Number(face[k]), ic = Number(face[k + 1]);
+        if (![root, ib, ic].every(i => Number.isInteger(i) && i >= 0 && i * 3 + 2 < verts.length)) continue;
+        pushTri(positions, normals, at(root), at(ib), at(ic), normalAt(root), normalAt(ib), normalAt(ic));
+        addTriColors(colors, colorAt(root), colorAt(ib), colorAt(ic));
+      }
+    }
+  }
+
+  function walk(node, parent) {
+    if (!node || typeof node !== 'object') return;
+    const local = Array.isArray(node.transformation) && node.transformation.length === 16
+      ? node.transformation.map(Number)
+      : IDENTITY;
+    const world = mul4(parent, local);
+    if (Array.isArray(node.meshes)) for (const idx of node.meshes) addMesh(Number(idx), world);
+    if (Array.isArray(node.children)) for (const child of node.children) walk(child, world);
+  }
+
+  if (scene.rootnode) walk(scene.rootnode, IDENTITY);
+  // Broken/minimal exporters sometimes omit node references. Still make them viewable.
+  for (let i = 0; i < meshes.length; i++) if (!used.has(i)) addMesh(i, IDENTITY);
+  if (positions.length < 9) throw new Error('Assimp: геометрия не найдена');
+  return {
+    positions: new Float32Array(positions),
+    normals: new Float32Array(normals),
+    colors: new Float32Array(colors),
+    hasColors: colors.some((v, i) => Math.abs(v - DEFAULT_COLOR[i % 3]) > 0.01)
+  };
+}
+
+function parseObj(buf) {
+  const text = new TextDecoder().decode(buf), vertices = [], vertexColors = [], positions = [], normals = [], colors = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line[0] === '#') continue;
+    if (line.startsWith('v ')) {
+      const p = line.split(/\s+/);
+      vertices.push([+p[1], +p[2], +p[3]]);
+      vertexColors.push(p.length >= 7 ? cleanColor([+p[4], +p[5], +p[6]], null) : null);
+      continue;
+    }
+    if (line.startsWith('f ')) {
+      const ids = line.slice(2).trim().split(/\s+/).map(t => {
+        let i = parseInt(t.split('/')[0], 10);
+        if (i < 0) i = vertices.length + i + 1;
+        return i - 1;
+      }).filter(i => i >= 0 && i < vertices.length);
+      for (let i = 1; i + 1 < ids.length; i++) {
+        const a = ids[0], b = ids[i], c = ids[i + 1];
+        pushTri(positions, normals, vertices[a], vertices[b], vertices[c]);
+        addTriColors(colors, vertexColors[a] || DEFAULT_COLOR, vertexColors[b] || DEFAULT_COLOR, vertexColors[c] || DEFAULT_COLOR);
+      }
+    }
+  }
+  if (positions.length < 9) throw new Error('OBJ: не нашёл треугольную геометрию');
+  return {
+    positions: new Float32Array(positions),
+    normals: new Float32Array(normals),
+    colors: new Float32Array(colors),
+    hasColors: vertexColors.some(Boolean)
+  };
+}
+
+function parseStl(buf) {
+  const dv = new DataView(buf), positions = [], normals = [];
+  let binary = false, count = 0;
+  if (buf.byteLength >= 84) { count = dv.getUint32(80, true); binary = 84 + count * 50 <= buf.byteLength && count > 0; }
+  if (binary) {
+    let o = 84;
+    for (let i = 0; i < count && o + 50 <= buf.byteLength; i++, o += 50) {
+      const n = [dv.getFloat32(o, true), dv.getFloat32(o + 4, true), dv.getFloat32(o + 8, true)];
+      const a = [dv.getFloat32(o + 12, true), dv.getFloat32(o + 16, true), dv.getFloat32(o + 20, true)];
+      const b = [dv.getFloat32(o + 24, true), dv.getFloat32(o + 28, true), dv.getFloat32(o + 32, true)];
+      const c = [dv.getFloat32(o + 36, true), dv.getFloat32(o + 40, true), dv.getFloat32(o + 44, true)];
+      pushTri(positions, normals, a, b, c, n, n, n);
+    }
+  } else {
+    const text = new TextDecoder().decode(buf), verts = [];
+    for (const m of text.matchAll(/vertex\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)/g)) {
+      verts.push([+m[1], +m[2], +m[3]]);
+      if (verts.length === 3) { pushTri(positions, normals, verts[0], verts[1], verts[2]); verts.length = 0; }
+    }
+  }
+  if (positions.length < 9) throw new Error('STL: не нашёл треугольную геометрию');
+  return { positions: new Float32Array(positions), normals: new Float32Array(normals) };
+}
+
+function accessorValues(gltf, bins, idx) {
+  const a = gltf.accessors?.[idx]; if (!a) throw new Error('GLTF: accessor не найден');
+  const bv = gltf.bufferViews?.[a.bufferView]; if (!bv) throw new Error('GLTF: bufferView не найден');
+  const bin = bins[bv.buffer || 0]; if (!bin) throw new Error('GLTF: бинарный буфер отсутствует');
+  const comps = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 }[a.type] || 1;
+  const bpc = { 5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4 }[a.componentType];
+  if (!bpc) throw new Error('GLTF: неподдерживаемый componentType');
+  const start = (bv.byteOffset || 0) + (a.byteOffset || 0), stride = bv.byteStride || comps * bpc, count = a.count || 0, out = new Array(count * comps), dv = new DataView(bin);
+  const read = off => {
+    switch (a.componentType) {
+      case 5120: return dv.getInt8(off);
+      case 5121: return dv.getUint8(off);
+      case 5122: return dv.getInt16(off, true);
+      case 5123: return dv.getUint16(off, true);
+      case 5125: return dv.getUint32(off, true);
+      case 5126: return dv.getFloat32(off, true);
+      default: return 0;
+    }
+  };
+  for (let i = 0; i < count; i++) for (let c = 0; c < comps; c++) out[i * comps + c] = read(start + i * stride + c * bpc);
+  return { values: out, components: comps, count };
+}
+
+function gltfMaterialColor(gltf, index) {
+  const material = gltf.materials?.[Number(index)];
+  return colorFromValue(material?.pbrMetallicRoughness?.baseColorFactor)
+    || colorFromValue(material?.diffuseFactor)
+    || colorFromValue(material?.baseColorFactor)
+    || DEFAULT_COLOR;
+}
+
+function extractGltf(gltf, bins) {
+  let prim = null;
+  for (const mesh of gltf.meshes || []) { for (const p of mesh.primitives || []) { if (p.attributes && p.attributes.POSITION !== undefined && (p.mode === undefined || p.mode === 4)) { prim = p; break; } } if (prim) break; }
+  if (!prim) throw new Error('GLTF: нет TRIANGLES/POSITION');
+  const pv = accessorValues(gltf, bins, prim.attributes.POSITION), nv = prim.attributes.NORMAL !== undefined ? accessorValues(gltf, bins, prim.attributes.NORMAL) : null;
+  const cv = prim.attributes.COLOR_0 !== undefined ? accessorValues(gltf, bins, prim.attributes.COLOR_0) : null;
+  const idx = prim.indices !== undefined ? accessorValues(gltf, bins, prim.indices).values : Array.from({ length: pv.count }, (_, i) => i);
+  const positions = [], normals = [], colors = [];
+  const material = gltfMaterialColor(gltf, prim.material);
+  const pointFor = i => [pv.values[i * 3], pv.values[i * 3 + 1], pv.values[i * 3 + 2]];
+  const normalFor = i => nv ? [nv.values[i * 3], nv.values[i * 3 + 1], nv.values[i * 3 + 2]] : null;
+  const colorFor = i => cv ? cleanColor([cv.values[i * cv.components], cv.values[i * cv.components + 1], cv.values[i * cv.components + 2]], material) : material;
+  for (let i = 0; i + 2 < idx.length; i += 3) {
+    const ia = idx[i], ib = idx[i + 1], ic = idx[i + 2];
+    pushTri(positions, normals, pointFor(ia), pointFor(ib), pointFor(ic), normalFor(ia), normalFor(ib), normalFor(ic));
+    addTriColors(colors, colorFor(ia), colorFor(ib), colorFor(ic));
+  }
+  if (positions.length < 9) throw new Error('GLTF: пустая геометрия');
+  return {
+    positions: new Float32Array(positions),
+    normals: new Float32Array(normals),
+    colors: new Float32Array(colors),
+    hasColors: !!cv || Math.abs(material[0] - DEFAULT_COLOR[0]) > 0.01 || Math.abs(material[1] - DEFAULT_COLOR[1]) > 0.01 || Math.abs(material[2] - DEFAULT_COLOR[2]) > 0.01
+  };
+}
+
+function parseGlb(buf) {
+  const dv = new DataView(buf);
+  if (buf.byteLength < 20 || dv.getUint32(0, true) !== 0x46546c67) throw new Error('GLB: неверный заголовок');
+  let off = 12, gltf = null, bin = null;
+  while (off + 8 <= buf.byteLength) {
+    const len = dv.getUint32(off, true), type = dv.getUint32(off + 4, true), start = off + 8, end = start + len;
+    if (end > buf.byteLength) break;
+    if (type === 0x4e4f534a) gltf = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, start, len)).replace(/\0+$/, ''));
+    else if (type === 0x004e4942) bin = buf.slice(start, end);
+    off = end;
+  }
+  if (!gltf || !bin) throw new Error('GLB: нет JSON/BIN chunk');
+  return extractGltf(gltf, [bin]);
+}
+
+function parseGltf(buf) {
+  const gltf = JSON.parse(new TextDecoder().decode(buf)), bins = [];
+  for (const b of gltf.buffers || []) {
+    if (!b.uri) throw new Error('GLTF: внешний buffer; используй .glb');
+    if (!b.uri.startsWith('data:')) throw new Error('GLTF: внешние .bin не поддерживаются fallback-парсером');
+    const comma = b.uri.indexOf(','), meta = b.uri.slice(0, comma), data = b.uri.slice(comma + 1);
+    if (meta.includes(';base64')) { const raw = atob(data), arr = new Uint8Array(raw.length); for (let i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i); bins.push(arr.buffer); }
+    else bins.push(new TextEncoder().encode(decodeURIComponent(data)).buffer);
+  }
+  return extractGltf(gltf, bins);
+}
+
+function parsePly(buf) {
+  const text = new TextDecoder().decode(buf);
+  if (!text.startsWith('ply')) throw new Error('PLY: неверный файл');
+  const end = text.indexOf('end_header');
+  if (end < 0) throw new Error('PLY: нет end_header');
+  const header = text.slice(0, end).split(/\r?\n/);
+  if (header.some(l => l.includes('format binary'))) throw new Error('PLY: пока fallback только ASCII');
+  let vc = 0, fc = 0;
+  for (const l of header) { let m = l.match(/^element vertex (\d+)/); if (m) vc = +m[1]; m = l.match(/^element face (\d+)/); if (m) fc = +m[1]; }
+  const lines = text.slice(end + 'end_header'.length).trim().split(/\r?\n/), verts = [], positions = [], normals = [];
+  for (let i = 0; i < vc && i < lines.length; i++) { const p = lines[i].trim().split(/\s+/).map(Number); verts.push([p[0], p[1], p[2]]); }
+  for (let i = 0; i < fc && vc + i < lines.length; i++) {
+    const p = lines[vc + i].trim().split(/\s+/).map(Number), n = p[0], ids = p.slice(1, 1 + n);
+    for (let k = 1; k + 1 < ids.length; k++) if (verts[ids[0]] && verts[ids[k]] && verts[ids[k + 1]]) pushTri(positions, normals, verts[ids[0]], verts[ids[k]], verts[ids[k + 1]]);
+  }
+  if (positions.length < 9) throw new Error('PLY: геометрия не найдена');
+  return { positions: new Float32Array(positions), normals: new Float32Array(normals) };
+}
+
+function occtMeshToGeometry(result) {
+  const meshes = Array.isArray(result?.meshes) ? result.meshes : [];
+  if (!result?.success || !meshes.length) {
+    const details = result?.error || result?.message || '';
+    throw new Error(`OpenCascade не получил треугольную сетку из STEP${details ? `: ${details}` : ''}`);
+  }
+  const positions = [], normals = [], colors = [];
+  for (const mesh of meshes) {
+    const verts = mesh?.attributes?.position?.array || [];
+    const norms = mesh?.attributes?.normal?.array || [];
+    const index = mesh?.index?.array || [];
+    const brepFaces = Array.isArray(mesh?.brep_faces) ? mesh.brep_faces : [];
+    const meshColor = colorFromValue(mesh?.color) || DEFAULT_COLOR;
+    if (verts.length < 9) continue;
+    const ids = index.length >= 3 ? index : Array.from({ length: Math.floor(verts.length / 3) }, (_, i) => i);
+    const hasNormals = norms.length >= verts.length;
+    const at = i => [Number(verts[i * 3]) || 0, Number(verts[i * 3 + 1]) || 0, Number(verts[i * 3 + 2]) || 0];
+    const normalAt = i => hasNormals ? [Number(norms[i * 3]) || 0, Number(norms[i * 3 + 1]) || 0, Number(norms[i * 3 + 2]) || 0] : null;
+    let faceGroup = 0, triangleIndex = 0;
+    for (let i = 0; i + 2 < ids.length; i += 3) {
+      const ia = Number(ids[i]), ib = Number(ids[i + 1]), ic = Number(ids[i + 2]);
+      if (![ia, ib, ic].every(v => Number.isInteger(v) && v >= 0 && v * 3 + 2 < verts.length)) continue;
+      while (faceGroup < brepFaces.length && Number(brepFaces[faceGroup]?.last) < triangleIndex) faceGroup++;
+      const face = brepFaces[faceGroup];
+      const color = face && triangleIndex >= Number(face.first) && triangleIndex <= Number(face.last)
+        ? colorFromValue(face.color) || meshColor
+        : meshColor;
+      pushTri(positions, normals, at(ia), at(ib), at(ic), normalAt(ia), normalAt(ib), normalAt(ic));
+      addTriColors(colors, color);
+      triangleIndex++;
+    }
+  }
+  if (positions.length < 9) throw new Error('OpenCascade: после tessellation нет валидных треугольников');
+  return {
+    positions: new Float32Array(positions),
+    normals: new Float32Array(normals),
+    colors: new Float32Array(colors),
+    hasColors: colors.some((v, i) => Math.abs(v - DEFAULT_COLOR[i % 3]) > 0.01),
+    engine: 'cadmpeg IPT + OpenCascade worker'
+  };
+}
+
+async function parseIpt(primary) {
+  self.postMessage({ type: 'status', text: 'IPT -> STEP в браузере…' });
+  const wasm = await loadIptWasm();
+  const step = wasm.ipt_to_step(new Uint8Array(primary.buffer), primary.name || 'part.ipt');
+  const occt = await loadOcct();
+  const attempts = [
+    { linearDeflection: 0.0025, angularDeflection: 0.6 },
+    { linearDeflection: 0.006, angularDeflection: 0.85 },
+    { linearDeflection: 0.015, angularDeflection: 1.1 }
+  ];
+  let lastError = null;
+  for (let i = 0; i < attempts.length; i++) {
+    const params = {
+      linearUnit: 'millimeter',
+      linearDeflectionType: 'bounding_box_ratio',
+      ...attempts[i]
+    };
+    self.postMessage({ type: 'status', text: `STEP -> 3D mesh в браузере (${i + 1}/${attempts.length})…` });
+    try {
+      const result = occt.ReadStepFile(new Uint8Array(step), params);
+      return occtMeshToGeometry(result);
+    } catch (error) {
+      lastError = error;
+      if (!String(error?.message || error).includes(String(MAX_TRIANGLES)) && i === 0) break;
+    }
+  }
+  throw lastError || new Error('IPT import failed');
+}
+
+function parseNative(buf, name) {
+  switch (extOf(name)) {
+    case '.obj': return parseObj(buf);
+    case '.stl': return parseStl(buf);
+    case '.glb': return parseGlb(buf);
+    case '.gltf': return parseGltf(buf);
+    case '.ply': return parsePly(buf);
+    default: throw new Error('native fallback: поддерживаются STL, OBJ, GLB, GLTF и ASCII PLY');
+  }
+}
+
+self.onmessage = async event => {
+  const msg = event.data || {};
+  if (msg.type !== 'parse') return;
+  try {
+    const files = (msg.files || []).filter(file => file && file.name && (file.buffer instanceof ArrayBuffer || (extOf(file.name) === '.stl' && typeof file.url === 'string')));
+    if (!files.length) throw new Error('Нет файла модели');
+    let geometry = null;
+    let engine = 'worker';
+    const primary = files[0];
+    if (extOf(primary.name) === '.stl') {
+      geometry = await IdeaTreeSTL.parse(primary, {
+        maxGeometryBytes: msg.maxGeometryBytes,
+        maxFileBytes: msg.maxFileBytes,
+        onProgress: text => self.postMessage({ type: 'status', text })
+      });
+      engine = 'STL streaming worker';
+    }
+    if (extOf(primary.name) === '.ipt') {
+      geometry = await parseIpt(primary);
+      engine = geometry.engine || 'cadmpeg IPT worker';
+    }
+    try {
+      if (!geometry) {
+        self.postMessage({ type: 'status', text: 'Загружаю Assimp/WASM…' });
+        const ajs = await loadAssimp();
+        self.postMessage({ type: 'status', text: 'Разбираю 3D на этом устройстве…' });
+        const list = new ajs.FileList();
+        const added = new Set();
+        const add = (name, buffer) => { if (!name || added.has(name)) return; list.AddFile(name, new Uint8Array(buffer)); added.add(name); };
+        for (const file of files) add(file.name, file.buffer);
+
+        // glTF commonly refers to a sidecar .bin by a relative path. Server filenames are flattened
+        // for storage, so add a path alias when a sibling attachment has the same basename.
+        if (primary && /\.gltf$/i.test(primary.name) && primary.buffer.byteLength <= 16 * 1024 * 1024) {
+          try {
+            const doc = JSON.parse(new TextDecoder().decode(primary.buffer));
+            const refs = [...(doc.buffers || []), ...(doc.images || [])].map(x => x && x.uri).filter(x => typeof x === 'string' && !x.startsWith('data:'));
+            for (const ref of refs) {
+              if (added.has(ref)) continue;
+              const base = ref.replace(/\\/g, '/').split('/').pop();
+              const match = files.find(f => f.name === ref || f.name.replace(/\\/g, '/').split('/').pop() === base);
+              if (match) add(ref, match.buffer);
+            }
+          } catch (_) {}
+        }
+
+        const result = ajs.ConvertFileList(list, 'assjson');
+        if (!result.IsSuccess() || result.FileCount() < 1) {
+          throw new Error(`Assimp не смог импортировать модель (код ${result.GetErrorCode()})`);
+        }
+        const resultFile = result.GetFile(0);
+        const jsonText = new TextDecoder().decode(resultFile.GetContent());
+        self.postMessage({ type: 'status', text: 'Готовлю геометрию…' });
+        geometry = sceneGeometry(JSON.parse(jsonText));
+        engine = 'AssimpJS/WASM worker';
+      }
+    } catch (assimpError) {
+      self.postMessage({ type: 'status', text: 'Пробую встроенный fallback parser…' });
+      try {
+        geometry = parseNative(primary.buffer, primary.name);
+        engine = 'native worker fallback';
+      } catch (nativeError) {
+        const a = assimpError && assimpError.message ? assimpError.message : String(assimpError);
+        const n = nativeError && nativeError.message ? nativeError.message : String(nativeError);
+        throw new Error(`${a}; fallback: ${n}`);
+      }
+    }
+    const message = {
+      type: 'done',
+      positions: geometry.positions.buffer,
+      normals: geometry.normals.buffer,
+      normalType: geometry.normals instanceof Int8Array ? 'int8' : 'float32',
+      colorType: geometry.colors instanceof Uint8Array ? 'uint8' : 'float32',
+      normalized: !!geometry.normalized,
+      dimensions: geometry.dimensions,
+      bytesRead: geometry.bytesRead,
+      triangles: geometry.positions.length / 9,
+      engine,
+      hasColors: !!geometry.hasColors
+    };
+    const transfers = [geometry.positions.buffer, geometry.normals.buffer];
+    if (geometry.colors && geometry.colors.length === geometry.positions.length) {
+      message.colors = geometry.colors.buffer;
+      transfers.push(geometry.colors.buffer);
+    }
+    self.postMessage(message, transfers);
+  } catch (error) {
+    self.postMessage({ type: 'error', message: error && error.message ? error.message : String(error) });
+  }
+};

@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Idea Tree 3D · Mesh lab</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1180px;background:#10151d;color:#eef6fa;font:15px system-ui;padding:4vw}header,footer,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}strong{font-size:22px;letter-spacing:-.7px;margin-right:auto}span{color:#65dfc6}button,label,select{cursor:pointer;background:#24303e;color:inherit;padding:10px 15px;border:none;border-radius:7px;font:inherit}button:hover,label:hover{background:#374a60}label{background:#72e6c6;color:#102124;font-weight:600}canvas{display:block;width:100%;height:58vh;touch-action:none;background:radial-gradient(#253442,#151d28);border:1px solid #293847;border-radius:14px;margin:22px 0;cursor:grab}footer,p{color:#a7bacb}output{color:#81e7cd;font:14px monospace}footer{margin-top:24px}
+</style>
+<header><strong><span>◈</span> Idea Tree 3D</strong><label>Open STL / OBJ<input hidden type="file" accept=".stl,.obj"></label></header>
+<canvas></canvas>
+<nav><button id="reset">Reset</button><button id="topView">Top</button><button id="front">Front</button>
+<select aria-label="Test mesh"><option value="50">50k triangles</option><option value="250">250k triangles</option><option value="750">750k triangles</option><option value="1500">1.5M triangles</option></select>
+<button id="run">Benchmark mesh</button></nav>
+<footer>Drag to rotate · Right drag to pan · Scroll to zoom</footer>
+<p><output aria-live="polite"></output></p>
+<script src="static/media3d.js"></script><script src="demo.js"></script></html>
